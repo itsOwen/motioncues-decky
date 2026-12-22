@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import signal
 import socket
@@ -85,20 +86,41 @@ def _service_owner() -> Tuple[str, int, int, str]:
     uid = os.geteuid()
     if uid != 0:
         try:
-            entry = pwd.getpwuid(uid)
-            return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+            return _checked_owner(pwd.getpwuid(uid))
         except KeyError:
             return "root", 0, 0, "/root"
     for name in (os.environ.get("SUDO_USER"), "deck"):
         if not name or name == "root":
             continue
         try:
-            entry = pwd.getpwnam(name)
-            return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+            return _checked_owner(pwd.getpwnam(name))
         except KeyError:
             continue
-    entry = pwd.getpwuid(0)
-    return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+    return _checked_owner(pwd.getpwuid(0))
+
+
+def _checked_owner(entry) -> Tuple[str, int, int, str]:
+    """Validate a passwd entry before its home directory is used as a base path."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", entry.pw_name or ""):
+        raise ValueError("unexpected user name: %r" % (entry.pw_name,))
+    home = os.path.realpath(entry.pw_dir)
+    if not os.path.isabs(home) or home == os.sep:
+        raise ValueError("unexpected home directory: %r" % (entry.pw_dir,))
+    return entry.pw_name, entry.pw_uid, entry.pw_gid, home
+
+
+def _confine(base: str, path: str) -> str:
+    """Return the realpath of `path` if it is inside `base`, else raise.
+
+    Paths here are built from the desktop user's home directory; pinning them
+    to that base means a mangled user/home value cannot point the plugin at an
+    arbitrary location.
+    """
+    base_real = os.path.realpath(base)
+    target_real = os.path.realpath(path)
+    if target_real != base_real and not target_real.startswith(base_real + os.sep):
+        raise ValueError("refusing to use %s: outside %s" % (target_real, base_real))
+    return target_real
 
 
 def _owner_env(user: str, uid: int, home: str) -> Dict[str, str]:
@@ -116,9 +138,9 @@ class MotionServicePlugin:
     def __init__(self):
         self._owner, self._uid, self._gid, self._home = _service_owner()
         self._env = _owner_env(self._owner, self._uid, self._home)
-        self.service_path = os.path.join(self._home, "sdmotion")
-        self.binary_path = os.path.join(self.service_path, "sdmotion")
-        self.unit_path = os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service")
+        self.service_path = _confine(self._home, os.path.join(self._home, "sdmotion"))
+        self.binary_path = _confine(self.service_path, os.path.join(self.service_path, "sdmotion"))
+        self.unit_path = _confine(self._home, os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service"))
         self._install_lock = threading.Lock()
         self.motion_data_thread = None
         self.motion_data_running = False
@@ -159,7 +181,7 @@ class MotionServicePlugin:
         """Hand files we created as root back to the desktop user."""
         if os.geteuid() != 0 or self._uid == 0:
             return
-        for root, dirs, files in os.walk(path):
+        for root, dirs, files in os.walk(_confine(self._home, path)):
             for name in [root, *[os.path.join(root, d) for d in dirs], *[os.path.join(root, f) for f in files]]:
                 try:
                     os.chown(name, self._uid, self._gid)
@@ -284,17 +306,20 @@ class MotionServicePlugin:
         Guards against zip-slip (absolute paths, `..`) and symlink entries, so a
         crafted archive cannot write outside the staging directory.
         """
-        dest = destination.resolve()
+        dest = os.path.realpath(destination)
         for info in archive.infolist():
             name = Path(info.filename)
             if name.is_absolute() or ".." in name.parts:
                 raise ValueError(f"refusing to extract unsafe path: {info.filename}")
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f"refusing to extract symlink: {info.filename}")
-            target = (dest / name).resolve()
-            if target != dest and dest not in target.parents:
-                raise ValueError(f"refusing to extract outside destination: {info.filename}")
-        archive.extractall(destination)
+            target = _confine(dest, os.path.join(dest, info.filename))
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with archive.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
 
     @staticmethod
     def _find_payload(staging: Path) -> Optional[Path]:
@@ -332,7 +357,7 @@ class MotionServicePlugin:
 
         # 3. optional desktop shortcut, only when the desktop directory exists
         shortcut = payload / "uninstall-sdmotion.desktop"
-        desktop = Path(self._home) / "Desktop"
+        desktop = Path(_confine(self._home, os.path.join(self._home, "Desktop")))
         if shortcut.exists() and desktop.is_dir():
             dst = desktop / shortcut.name
             shutil.copy2(shortcut, dst)
