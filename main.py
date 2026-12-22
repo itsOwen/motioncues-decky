@@ -147,6 +147,7 @@ class MotionServicePlugin:
         self.binary_path = _confine(self.service_path, os.path.join(self.service_path, "sdmotion"))
         self.unit_path = _confine(self._home, os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service"))
         self._mutation_lock = threading.Lock()
+        self._monitor_lock = threading.Lock()
         self.motion_data_thread = None
         self.motion_data_stop = None
         self.motion_data_running = False
@@ -262,7 +263,16 @@ class MotionServicePlugin:
 
     async def _unload(self):
         """Plugin cleanup"""
-        await self.stop_motion_service()
+        # Wait for an install/start/stop that is already running (the blocking
+        # acquire happens in a worker thread), then clean up while holding the
+        # lock so no new mutation starts during shutdown.
+        await asyncio.to_thread(self._mutation_lock.acquire)
+        try:
+            await asyncio.to_thread(self._stop_sync)
+        except Exception as e:
+            decky.logger.error(f"Unload cleanup error: {e}")
+        finally:
+            self._mutation_lock.release()
         decky.logger.info("Motion Service plugin unloaded")
 
     ZIP_NAMES = (
@@ -350,6 +360,23 @@ class MotionServicePlugin:
 
     def _install_payload(self, payload: Path) -> Dict[str, Any]:
         """Install the extracted payload for the desktop user."""
+        # 0. validate the payload before disturbing a working installation: the
+        #    unit has to start the binary we are about to install
+        unit_src = payload / "sdmotion.service"
+        expected_exec = "%h/" + os.path.relpath(self.binary_path, self._home)
+        exec_starts = [
+            line.split("=", 1)[1].strip()
+            for line in unit_src.read_text().splitlines()
+            if line.strip().startswith("ExecStart=")
+        ]
+        if expected_exec not in exec_starts:
+            message = (
+                "%s starts %s, expected %s; refusing to install"
+                % (unit_src.name, exec_starts or "nothing", expected_exec)
+            )
+            decky.logger.error(message)
+            return {"status": "error", "message": message}
+
         # 1. binary + helper scripts
         os.makedirs(self.service_path, exist_ok=True)
         # A running service keeps its executable busy (ETXTBSY), so stop it and
@@ -371,22 +398,8 @@ class MotionServicePlugin:
             os.chmod(dst, 0o755)
 
         # 2. systemd user unit (install.sh's `systemctl --user` and `$HOME/Desktop`
-        #    steps assumed a login shell, so do it here instead). Check that the
-        #    unit points at the binary we just installed before enabling it.
-        unit_src = payload / "sdmotion.service"
-        expected_exec = "%h/" + os.path.relpath(self.binary_path, self._home)
-        exec_starts = [
-            line.split("=", 1)[1].strip()
-            for line in unit_src.read_text().splitlines()
-            if line.strip().startswith("ExecStart=")
-        ]
-        if expected_exec not in exec_starts:
-            message = (
-                "%s starts %s, expected %s; refusing to install"
-                % (unit_src.name, exec_starts or "nothing", expected_exec)
-            )
-            decky.logger.error(message)
-            return {"status": "error", "message": message}
+        #    steps assumed a login shell, so do it here instead); already
+        #    validated in step 0
         os.makedirs(os.path.dirname(self.unit_path), exist_ok=True)
         shutil.copy2(unit_src, self.unit_path)
 
@@ -554,17 +567,20 @@ class MotionServicePlugin:
 
     def _stop_monitor(self, timeout: float = 3.0):
         """Signal the monitor thread to exit and wait for it."""
-        stop = self.motion_data_stop
-        thread = self.motion_data_thread
-        if stop is not None:
-            stop.set()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=timeout)
-            if thread.is_alive():
-                decky.logger.warning("Motion monitor thread did not stop in time")
-        self.motion_data_thread = None
-        self.motion_data_stop = None
-        self.motion_data_running = False
+        with self._monitor_lock:
+            stop = self.motion_data_stop
+            thread = self.motion_data_thread
+            if stop is not None:
+                stop.set()
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout)
+                if thread.is_alive():
+                    decky.logger.warning("Motion monitor thread did not stop in time")
+            # clear the state only if it still belongs to this monitor
+            if self.motion_data_thread is thread and self.motion_data_stop is stop:
+                self.motion_data_thread = None
+                self.motion_data_stop = None
+                self.motion_data_running = False
 
     def _stop_sync(self) -> Dict[str, Any]:
         self._stop_monitor()
@@ -767,15 +783,16 @@ class MotionServicePlugin:
     async def start_motion_monitoring(self) -> Dict[str, Any]:
         """Start monitoring motion data for cues"""
         try:
-            if self.motion_data_thread is not None and self.motion_data_thread.is_alive():
-                return {"status": "success", "message": "Motion monitoring already running"}
+            with self._monitor_lock:
+                if self.motion_data_thread is not None and self.motion_data_thread.is_alive():
+                    return {"status": "success", "message": "Motion monitoring already running"}
 
-            stop = threading.Event()
-            thread = threading.Thread(target=self._monitor_motion_data, args=(stop,), daemon=True)
-            self.motion_data_stop = stop
-            self.motion_data_thread = thread
-            self.motion_data_running = True
-            thread.start()
+                stop = threading.Event()
+                thread = threading.Thread(target=self._monitor_motion_data, args=(stop,), daemon=True)
+                self.motion_data_stop = stop
+                self.motion_data_thread = thread
+                self.motion_data_running = True
+                thread.start()
             
             decky.logger.info("Motion monitoring started")
             return {"status": "success", "message": "Motion monitoring started"}
@@ -787,7 +804,7 @@ class MotionServicePlugin:
     async def stop_motion_monitoring(self) -> Dict[str, Any]:
         """Stop monitoring motion data"""
         try:
-            self._stop_monitor()
+            await asyncio.to_thread(self._stop_monitor)
             
             decky.logger.info("Motion monitoring stopped")
             return {"status": "success", "message": "Motion monitoring stopped"}
