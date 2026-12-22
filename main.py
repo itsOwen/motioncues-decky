@@ -278,6 +278,25 @@ class MotionServicePlugin:
             return {"status": "error", "message": f"Could not download the motion service binary: {e}"}
 
     @staticmethod
+    def _extract_zip(archive: zipfile.ZipFile, destination: Path) -> None:
+        """Extract only entries that stay inside destination.
+
+        Guards against zip-slip (absolute paths, `..`) and symlink entries, so a
+        crafted archive cannot write outside the staging directory.
+        """
+        dest = destination.resolve()
+        for info in archive.infolist():
+            name = Path(info.filename)
+            if name.is_absolute() or ".." in name.parts:
+                raise ValueError(f"refusing to extract unsafe path: {info.filename}")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f"refusing to extract symlink: {info.filename}")
+            target = (dest / name).resolve()
+            if target != dest and dest not in target.parents:
+                raise ValueError(f"refusing to extract outside destination: {info.filename}")
+        archive.extractall(destination)
+
+    @staticmethod
     def _find_payload(staging: Path) -> Optional[Path]:
         for root, _dirs, files in os.walk(staging):
             if "sdmotion" in files and "sdmotion.service" in files:
@@ -288,6 +307,15 @@ class MotionServicePlugin:
         """Install the extracted payload for the desktop user."""
         # 1. binary + helper scripts
         os.makedirs(self.service_path, exist_ok=True)
+        # A running service keeps its executable busy (ETXTBSY), so stop it and
+        # unlink the old binary before writing the new one (what install.sh's
+        # `rm` did).
+        self._systemctl("stop", "sdmotion.service", timeout=30)
+        try:
+            if os.path.exists(self.binary_path):
+                os.remove(self.binary_path)
+        except OSError as e:
+            decky.logger.warning(f"Could not remove the old binary: {e}")
         shutil.copy2(payload / "sdmotion", self.binary_path)
         os.chmod(self.binary_path, 0o755)
         for name in ("uninstall.sh", "logcurrentrun.sh"):
@@ -377,8 +405,13 @@ class MotionServicePlugin:
         # Stage the archive elsewhere: a bad zip must not leave a half-extracted
         # tree where the binary is expected.
         with tempfile.TemporaryDirectory(prefix="sdmotion-install-") as staging:
-            with zipfile.ZipFile(zip_path) as archive:
-                archive.extractall(staging)
+            try:
+                with zipfile.ZipFile(zip_path) as archive:
+                    self._extract_zip(archive, Path(staging))
+            except (zipfile.BadZipFile, ValueError) as e:
+                message = f"Refusing to use {zip_path}: {e}"
+                decky.logger.error(message)
+                return {"status": "error", "message": message}
             payload = self._find_payload(Path(staging))
             if payload is None:
                 listing = sorted(
