@@ -198,16 +198,31 @@ class MotionServicePlugin:
         finally:
             self._mutation_lock.release()
 
-    def _chown_tree(self, path: str):
-        """Hand files we created as root back to the desktop user."""
+    def _chown_entry(self, path: str):
+        """Hand one entry back to the desktop user without following symlinks."""
         if os.geteuid() != 0 or self._uid == 0:
             return
-        for root, dirs, files in os.walk(_confine(self._home, path)):
-            for name in [root, *[os.path.join(root, d) for d in dirs], *[os.path.join(root, f) for f in files]]:
-                try:
-                    os.chown(name, self._uid, self._gid)
-                except OSError as e:
-                    decky.logger.warning(f"chown failed for {name}: {e}")
+        try:
+            os.chown(path, self._uid, self._gid, follow_symlinks=False)
+        except OSError as e:
+            decky.logger.warning(f"chown failed for {path}: {e}")
+
+    def _chown_tree(self, path: str):
+        """Hand the installed service directory back to the desktop user.
+
+        Symlinks are never followed: chowning through one would change the
+        owner of whatever it points at, not of the link.
+        """
+        if os.geteuid() != 0 or self._uid == 0:
+            return
+        root_dir = _confine(self._home, path)
+        self._chown_entry(root_dir)
+        for root, dirs, files in os.walk(root_dir, followlinks=False):
+            for name in [*dirs, *files]:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    continue
+                self._chown_entry(full)
 
     def _udp_port_probe(self) -> bool:
         """Best effort: UDP has no handshake, so this only proves we could send."""
@@ -343,10 +358,13 @@ class MotionServicePlugin:
                 raise ValueError(f"refusing to extract unsafe path: {info.filename}")
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f"refusing to extract symlink: {info.filename}")
-            target = _confine(dest, os.path.join(dest, info.filename))
             if info.is_dir():
-                os.makedirs(target, exist_ok=True)
+                target = os.path.realpath(os.path.join(dest, info.filename))
+                if target == dest:
+                    continue  # the archive's own "./" entry
+                os.makedirs(_confine(dest, target), exist_ok=True)
                 continue
+            target = _confine(dest, os.path.join(dest, info.filename))
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with archive.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out)
@@ -357,6 +375,28 @@ class MotionServicePlugin:
             if "sdmotion" in files and "sdmotion.service" in files:
                 return Path(root)
         return None
+
+    @staticmethod
+    def _put_file(src: Path, dst: str, mode: int = 0o755) -> None:
+        """Install `src` at `dst` by writing a temp file and replacing it.
+
+        os.replace swaps the directory entry itself, so an existing symlink at
+        `dst` is replaced instead of written through (the plugin runs as root).
+        """
+        directory = os.path.dirname(dst)
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".sdmotion-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as handle:
+                shutil.copyfileobj(handle, out)
+            os.chmod(tmp, mode)
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _install_payload(self, payload: Path) -> Dict[str, Any]:
         """Install the extracted payload for the desktop user."""
@@ -377,42 +417,32 @@ class MotionServicePlugin:
             decky.logger.error(message)
             return {"status": "error", "message": message}
 
-        # 1. binary + helper scripts
+        # 1. binary + helper scripts. A running service keeps its executable
+        #    busy (ETXTBSY), so stop it first; a missing unit on a first install
+        #    is fine, any other failure is not.
+        rc, out, err = self._systemctl("stop", "sdmotion.service", timeout=30)
+        if rc != 0 and not (rc == 5 or "not loaded" in err.lower()):
+            return self._failed("systemctl --user stop sdmotion.service", rc, out, err)
         os.makedirs(self.service_path, exist_ok=True)
-        # A running service keeps its executable busy (ETXTBSY), so stop it and
-        # unlink the old binary before writing the new one (what install.sh's
-        # `rm` did).
-        self._systemctl("stop", "sdmotion.service", timeout=30)
-        try:
-            if os.path.exists(self.binary_path):
-                os.remove(self.binary_path)
-        except OSError as e:
-            decky.logger.warning(f"Could not remove the old binary: {e}")
-        shutil.copy2(payload / "sdmotion", self.binary_path)
-        os.chmod(self.binary_path, 0o755)
+        self._put_file(payload / "sdmotion", self.binary_path, 0o755)
         for src in sorted(payload.glob("*.sh")):
             if src.name == "install.sh":
                 continue
-            dst = os.path.join(self.service_path, src.name)
-            shutil.copy2(src, dst)
-            os.chmod(dst, 0o755)
+            self._put_file(src, os.path.join(self.service_path, src.name), 0o755)
 
         # 2. systemd user unit (install.sh's `systemctl --user` and `$HOME/Desktop`
         #    steps assumed a login shell, so do it here instead); already
         #    validated in step 0
-        os.makedirs(os.path.dirname(self.unit_path), exist_ok=True)
-        shutil.copy2(unit_src, self.unit_path)
+        self._put_file(unit_src, self.unit_path, 0o644)
 
         # 3. optional desktop shortcut, only when the desktop directory exists
         shortcut = payload / "uninstall-sdmotion.desktop"
         desktop = Path(_confine(self._home, os.path.join(self._home, "Desktop")))
         if shortcut.exists() and desktop.is_dir():
-            dst = desktop / shortcut.name
-            shutil.copy2(shortcut, dst)
-            os.chmod(dst, 0o755)
+            self._put_file(shortcut, os.path.join(str(desktop), shortcut.name), 0o755)
 
         self._chown_tree(self.service_path)
-        self._chown_tree(os.path.dirname(self.unit_path))
+        self._chown_entry(self.unit_path)
 
         # 4. register and start the user service
         steps = []
@@ -599,9 +629,14 @@ class MotionServicePlugin:
             return {"status": "error", "message": str(e)}
 
     def _uninstall_sync(self) -> Dict[str, Any]:
-        self._stop_sync()
-        self._systemctl("disable", "sdmotion.service", timeout=30)
         problems: List[str] = []
+        stop_result = self._stop_sync()
+        if stop_result.get("status") != "success":
+            problems.append(stop_result.get("message", "stopping the service failed"))
+
+        rc, out, err = self._systemctl("disable", "sdmotion.service", timeout=30)
+        if rc != 0 and not (rc == 5 or "not loaded" in err.lower()):
+            problems.append("disable failed: %s" % ((err or out).strip() or "exit %d" % rc))
 
         # Belt and braces: never remove the home directory or anything that
         # resolves outside the expected service directory.
@@ -629,7 +664,9 @@ class MotionServicePlugin:
             except OSError as e:
                 problems.append("%s: %s" % (self.unit_path, e))
 
-        self._systemctl("daemon-reload", timeout=30)
+        rc, out, err = self._systemctl("daemon-reload", timeout=30)
+        if rc != 0:
+            problems.append("daemon-reload failed: %s" % ((err or out).strip() or "exit %d" % rc))
 
         if problems:
             message = "Motion service uninstalled with problems: " + "; ".join(problems)
