@@ -89,7 +89,13 @@ def _service_owner() -> Tuple[str, int, int, str]:
             return _checked_owner(pwd.getpwuid(uid))
         except KeyError:
             return "root", 0, 0, "/root"
-    for name in (os.environ.get("SUDO_USER"), "deck"):
+    candidates = (
+        os.environ.get("SUDO_USER"),
+        os.environ.get("DECKY_USER"),
+        getattr(decky, "USER", None),
+        "deck",
+    )
+    for name in candidates:
         if not name or name == "root":
             continue
         try:
@@ -144,8 +150,9 @@ class MotionServicePlugin:
             # uninstall would then delete through it.
             raise ValueError("refusing to use %s: it is a symlink" % raw_service_path)
         self.service_path = _confine(self._home, raw_service_path)
-        self.binary_path = _confine(self.service_path, os.path.join(self.service_path, "sdmotion"))
-        self.unit_path = _confine(self._home, os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service"))
+        self.binary_path = os.path.join(self.service_path, "sdmotion")
+        self.unit_dir = _confine(self._home, os.path.join(self._home, ".config", "systemd", "user"))
+        self.unit_path = os.path.join(self.unit_dir, "sdmotion.service")
         self._mutation_lock = threading.Lock()
         self._monitor_lock = threading.Lock()
         self.motion_data_thread = None
@@ -337,7 +344,17 @@ class MotionServicePlugin:
                     "message": f"Downloaded {name} failed its checksum (expected {digest}, got {actual})",
                 }
             target = bin_dir / name
-            target.write_bytes(payload)
+            tmp = bin_dir / (".%s.part" % name)
+            try:
+                with open(tmp, "wb") as handle:
+                    handle.write(payload)
+                os.replace(tmp, target)  # only publish a complete archive
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             decky.logger.info(f"Downloaded {name} ({len(payload)} bytes, sha256 OK)")
             return None
         except Exception as e:
@@ -376,27 +393,61 @@ class MotionServicePlugin:
                 return Path(root)
         return None
 
-    @staticmethod
-    def _put_file(src: Path, dst: str, mode: int = 0o755) -> None:
-        """Install `src` at `dst` by writing a temp file and replacing it.
-
-        os.replace swaps the directory entry itself, so an existing symlink at
-        `dst` is replaced instead of written through (the plugin runs as root).
-        """
-        directory = os.path.dirname(dst)
+    def _make_dirs(self, directory: str) -> None:
+        """mkdir -p, handing any directory we had to create back to the user."""
+        missing = []
+        probe = directory
+        while probe and not os.path.isdir(probe):
+            missing.append(probe)
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
         os.makedirs(directory, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".sdmotion-", dir=directory)
+        for created in reversed(missing):
+            self._chown_entry(created)
+
+    def _put_file(self, src: Path, dst: str, mode: int = 0o755) -> None:
+        """Install `src` at `dst` without following symlinks or trusts.
+
+        The destination is re-checked at write time, then the temp file is
+        created and renamed relative to a directory handle opened with
+        O_NOFOLLOW, so swapping a parent directory for a symlink between
+        initialisation and install cannot redirect the write.
+        """
+        # resolve the parent (it must stay inside the home), keep the leaf as a
+        # plain directory entry so replacing it swaps a symlink instead of
+        # following it
+        directory = _confine(self._home, os.path.dirname(dst))
+        name = os.path.basename(dst)
+        self._make_dirs(directory)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        tmp_name = ".sdmotion-%d.tmp" % os.getpid()
         try:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dir_fd,
+            )
             with os.fdopen(fd, "wb") as out, open(src, "rb") as handle:
                 shutil.copyfileobj(handle, out)
-            os.chmod(tmp, mode)
-            os.replace(tmp, dst)
+                os.fchmod(out.fileno(), mode)
+            # replaces the directory entry itself, so an existing symlink is
+            # swapped out rather than written through
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except BaseException:
             try:
-                os.unlink(tmp)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
             raise
+        finally:
+            os.close(dir_fd)
 
     def _install_payload(self, payload: Path) -> Dict[str, Any]:
         """Install the extracted payload for the desktop user."""
