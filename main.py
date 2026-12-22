@@ -118,8 +118,8 @@ def _confine(base: str, path: str) -> str:
     """
     base_real = os.path.realpath(base)
     target_real = os.path.realpath(path)
-    if target_real != base_real and not target_real.startswith(base_real + os.sep):
-        raise ValueError("refusing to use %s: outside %s" % (target_real, base_real))
+    if not target_real.startswith(base_real + os.sep):
+        raise ValueError("refusing to use %s: not inside %s" % (target_real, base_real))
     return target_real
 
 
@@ -138,11 +138,17 @@ class MotionServicePlugin:
     def __init__(self):
         self._owner, self._uid, self._gid, self._home = _service_owner()
         self._env = _owner_env(self._owner, self._uid, self._home)
-        self.service_path = _confine(self._home, os.path.join(self._home, "sdmotion"))
+        raw_service_path = os.path.join(self._home, "sdmotion")
+        if os.path.islink(raw_service_path):
+            # A symlinked ~/sdmotion could point anywhere, e.g. at $HOME, and
+            # uninstall would then delete through it.
+            raise ValueError("refusing to use %s: it is a symlink" % raw_service_path)
+        self.service_path = _confine(self._home, raw_service_path)
         self.binary_path = _confine(self.service_path, os.path.join(self.service_path, "sdmotion"))
         self.unit_path = _confine(self._home, os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service"))
-        self._install_lock = threading.Lock()
+        self._mutation_lock = threading.Lock()
         self.motion_data_thread = None
+        self.motion_data_stop = None
         self.motion_data_running = False
         self.latest_motion_data = {}
         self.motion_history = []
@@ -176,6 +182,20 @@ class MotionServicePlugin:
 
     def _systemctl(self, *args, timeout=DEFAULT_TIMEOUT):
         return self._run_as_owner(["systemctl", "--user", *args], timeout=timeout)
+
+    def _run_exclusive(self, fn, label: str) -> Dict[str, Any]:
+        """Run a state-changing step under the mutation lock.
+
+        Called inside the worker thread, so a cancelled await cannot release the
+        lock while the work keeps running. install, uninstall, start and stop
+        share it; status polling stays unlocked.
+        """
+        if not self._mutation_lock.acquire(blocking=False):
+            return {"status": "error", "message": "%s already in progress" % label}
+        try:
+            return fn()
+        finally:
+            self._mutation_lock.release()
 
     def _chown_tree(self, path: str):
         """Hand files we created as root back to the desktop user."""
@@ -343,17 +363,32 @@ class MotionServicePlugin:
             decky.logger.warning(f"Could not remove the old binary: {e}")
         shutil.copy2(payload / "sdmotion", self.binary_path)
         os.chmod(self.binary_path, 0o755)
-        for name in ("uninstall.sh", "logcurrentrun.sh"):
-            src = payload / name
-            if src.exists():
-                dst = os.path.join(self.service_path, name)
-                shutil.copy2(src, dst)
-                os.chmod(dst, 0o755)
+        for src in sorted(payload.glob("*.sh")):
+            if src.name == "install.sh":
+                continue
+            dst = os.path.join(self.service_path, src.name)
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
 
         # 2. systemd user unit (install.sh's `systemctl --user` and `$HOME/Desktop`
-        #    steps assumed a login shell, so do it here instead)
+        #    steps assumed a login shell, so do it here instead). Check that the
+        #    unit points at the binary we just installed before enabling it.
+        unit_src = payload / "sdmotion.service"
+        expected_exec = "%h/" + os.path.relpath(self.binary_path, self._home)
+        exec_starts = [
+            line.split("=", 1)[1].strip()
+            for line in unit_src.read_text().splitlines()
+            if line.strip().startswith("ExecStart=")
+        ]
+        if expected_exec not in exec_starts:
+            message = (
+                "%s starts %s, expected %s; refusing to install"
+                % (unit_src.name, exec_starts or "nothing", expected_exec)
+            )
+            decky.logger.error(message)
+            return {"status": "error", "message": message}
         os.makedirs(os.path.dirname(self.unit_path), exist_ok=True)
-        shutil.copy2(payload / "sdmotion.service", self.unit_path)
+        shutil.copy2(unit_src, self.unit_path)
 
         # 3. optional desktop shortcut, only when the desktop directory exists
         shortcut = payload / "uninstall-sdmotion.desktop"
@@ -459,18 +494,14 @@ class MotionServicePlugin:
         the button stayed on "Installing Dependencies..." and the status poll
         never answered again.
         """
-        if not self._install_lock.acquire(blocking=False):
-            return {"status": "error", "message": "Installation already in progress"}
         try:
-            return await asyncio.to_thread(self._install_sync)
+            return await asyncio.to_thread(self._run_exclusive, self._install_sync, "Installation")
         except Exception as e:
             import traceback
 
             decky.logger.error(f"Installation error: {e}")
             decky.logger.error(f"Full traceback: {traceback.format_exc()}")
             return {"status": "error", "message": f"Installation error: {e}"}
-        finally:
-            self._install_lock.release()
 
     def _status_sync(self) -> Dict[str, Any]:
         if not os.path.exists(self.binary_path):
@@ -516,15 +547,27 @@ class MotionServicePlugin:
     async def start_motion_service(self) -> Dict[str, Any]:
         """Start the motion service"""
         try:
-            return await asyncio.to_thread(self._start_sync)
+            return await asyncio.to_thread(self._run_exclusive, self._start_sync, "Service start")
         except Exception as e:
             decky.logger.error(f"Start service error: {str(e)}")
             return {"status": "error", "message": str(e)}
 
-    def _stop_sync(self) -> Dict[str, Any]:
+    def _stop_monitor(self, timeout: float = 3.0):
+        """Signal the monitor thread to exit and wait for it."""
+        stop = self.motion_data_stop
+        thread = self.motion_data_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                decky.logger.warning("Motion monitor thread did not stop in time")
+        self.motion_data_thread = None
+        self.motion_data_stop = None
         self.motion_data_running = False
-        if self.motion_data_thread and self.motion_data_thread.is_alive():
-            self.motion_data_thread.join(timeout=2)
+
+    def _stop_sync(self) -> Dict[str, Any]:
+        self._stop_monitor()
         rc, out, err = self._systemctl("stop", "sdmotion.service", timeout=30)
         if rc != 0:
             return self._failed("systemctl --user stop sdmotion.service", rc, out, err)
@@ -534,7 +577,7 @@ class MotionServicePlugin:
     async def stop_motion_service(self) -> Dict[str, Any]:
         """Stop the motion service"""
         try:
-            return await asyncio.to_thread(self._stop_sync)
+            return await asyncio.to_thread(self._run_exclusive, self._stop_sync, "Service stop")
         except Exception as e:
             decky.logger.error(f"Stop service error: {str(e)}")
             return {"status": "error", "message": str(e)}
@@ -542,26 +585,52 @@ class MotionServicePlugin:
     def _uninstall_sync(self) -> Dict[str, Any]:
         self._stop_sync()
         self._systemctl("disable", "sdmotion.service", timeout=30)
-        if os.path.exists(self.service_path):
-            shutil.rmtree(self.service_path, ignore_errors=True)
+        problems: List[str] = []
+
+        # Belt and braces: never remove the home directory or anything that
+        # resolves outside the expected service directory.
+        home_real = os.path.realpath(self._home)
+        service_real = os.path.realpath(self.service_path)
+        if service_real == home_real or not service_real.startswith(home_real + os.sep):
+            problems.append("refusing to remove %s" % self.service_path)
+        elif os.path.islink(self.service_path):
+            try:
+                os.unlink(self.service_path)
+            except OSError as e:
+                problems.append("%s: %s" % (self.service_path, e))
+        elif os.path.exists(self.service_path):
+            try:
+                shutil.rmtree(self.service_path)
+            except OSError as e:
+                problems.append("%s: %s" % (self.service_path, e))
+            else:
+                if os.path.exists(self.service_path):
+                    problems.append("%s still exists" % self.service_path)
+
         if os.path.exists(self.unit_path):
             try:
                 os.remove(self.unit_path)
             except OSError as e:
-                decky.logger.warning(f"Could not remove {self.unit_path}: {e}")
+                problems.append("%s: %s" % (self.unit_path, e))
+
         self._systemctl("daemon-reload", timeout=30)
+
+        if problems:
+            message = "Motion service uninstalled with problems: " + "; ".join(problems)
+            decky.logger.error(message)
+            return {"status": "error", "message": message}
         decky.logger.info("Motion service uninstalled")
         return {"status": "success", "message": "Motion service uninstalled"}
 
     async def uninstall_motion_service(self) -> Dict[str, Any]:
         """Uninstall the motion service"""
         try:
-            return await asyncio.to_thread(self._uninstall_sync)
+            return await asyncio.to_thread(self._run_exclusive, self._uninstall_sync, "Uninstall")
         except Exception as e:
             decky.logger.error(f"Uninstall error: {str(e)}")
             return {"status": "error", "message": str(e)}
 
-    def _monitor_motion_data(self):
+    def _monitor_motion_data(self, stop_event: threading.Event):
         """Background thread to monitor motion data and detect motion sickness patterns"""
         sock = None
         try:
@@ -574,7 +643,7 @@ class MotionServicePlugin:
             
             decky.logger.info(f"Motion monitoring started on port {sock.getsockname()[1]}")
             
-            while self.motion_data_running:
+            while not stop_event.is_set():
                 try:
                     data, addr = sock.recvfrom(1024)
                     motion_data = json.loads(data.decode('utf-8'))
@@ -698,12 +767,15 @@ class MotionServicePlugin:
     async def start_motion_monitoring(self) -> Dict[str, Any]:
         """Start monitoring motion data for cues"""
         try:
-            if self.motion_data_running:
+            if self.motion_data_thread is not None and self.motion_data_thread.is_alive():
                 return {"status": "success", "message": "Motion monitoring already running"}
-            
+
+            stop = threading.Event()
+            thread = threading.Thread(target=self._monitor_motion_data, args=(stop,), daemon=True)
+            self.motion_data_stop = stop
+            self.motion_data_thread = thread
             self.motion_data_running = True
-            self.motion_data_thread = threading.Thread(target=self._monitor_motion_data, daemon=True)
-            self.motion_data_thread.start()
+            thread.start()
             
             decky.logger.info("Motion monitoring started")
             return {"status": "success", "message": "Motion monitoring started"}
@@ -715,9 +787,7 @@ class MotionServicePlugin:
     async def stop_motion_monitoring(self) -> Dict[str, Any]:
         """Stop monitoring motion data"""
         try:
-            self.motion_data_running = False
-            if self.motion_data_thread and self.motion_data_thread.is_alive():
-                self.motion_data_thread.join(timeout=3)
+            self._stop_monitor()
             
             decky.logger.info("Motion monitoring stopped")
             return {"status": "success", "message": "Motion monitoring stopped"}
