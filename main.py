@@ -1,22 +1,125 @@
 import decky
-import os
-import subprocess
-import shutil
-import zipfile
-import threading
-import socket
+import asyncio
+import hashlib
 import json
-import time
-import math
-from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+import os
+import pwd
+import shutil
 import signal
-from datetime import datetime, timedelta
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Dict, Any, List, Optional, Tuple
+
+MAX_OUTPUT_CHARS = 4000
+DEFAULT_TIMEOUT = 20
+INSTALL_TIMEOUT = 300
+
+
+def _read_tail(handle) -> str:
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - MAX_OUTPUT_CHARS))
+    return handle.read().decode("utf-8", "replace")
+
+
+def _run(cmd: List[str], *, cwd=None, env=None, timeout=DEFAULT_TIMEOUT):
+    """Run a command without ever blocking on inherited pipes or a stuck child.
+
+    stdout/stderr go to temp files instead of pipes: a grandchild that keeps a
+    pipe open makes the parent wait for EOF forever, even after the timeout has
+    killed the shell it started. The whole process group is killed on timeout,
+    so nothing outlives the request.
+    """
+    out_f = tempfile.TemporaryFile()
+    err_f = tempfile.TemporaryFile()
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        except OSError as e:
+            return 127, "", str(e)
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rc = -9
+        out = _read_tail(out_f)
+        err = _read_tail(err_f)
+        if timed_out:
+            err = (err + "\n[timed out after %ds; killed]" % timeout).strip()
+            rc = 124 if rc == 0 else rc
+        return rc, out, err
+    finally:
+        out_f.close()
+        err_f.close()
+
+
+def _service_owner() -> Tuple[str, int, int, str]:
+    """(user, uid, gid, home) of the account that owns the desktop session.
+
+    Decky plugins run as root. `systemctl --user` and the unit file's `%h` refer
+    to the login user's session, so the service has to be installed for that
+    user, not for root.
+    """
+    uid = os.geteuid()
+    if uid != 0:
+        try:
+            entry = pwd.getpwuid(uid)
+            return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+        except KeyError:
+            return "root", 0, 0, "/root"
+    for name in (os.environ.get("SUDO_USER"), "deck"):
+        if not name or name == "root":
+            continue
+        try:
+            entry = pwd.getpwnam(name)
+            return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+        except KeyError:
+            continue
+    entry = pwd.getpwuid(0)
+    return entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir
+
+
+def _owner_env(user: str, uid: int, home: str) -> Dict[str, str]:
+    return {
+        "HOME": home,
+        "USER": user,
+        "LOGNAME": user,
+        "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "XDG_RUNTIME_DIR": "/run/user/%d" % uid,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/%d/bus" % uid,
+    }
+
 
 class MotionServicePlugin:
     def __init__(self):
-        self.service_path = os.path.expanduser("~/sdmotion")
+        self._owner, self._uid, self._gid, self._home = _service_owner()
+        self._env = _owner_env(self._owner, self._uid, self._home)
+        self.service_path = os.path.join(self._home, "sdmotion")
         self.binary_path = os.path.join(self.service_path, "sdmotion")
+        self.unit_path = os.path.join(self._home, ".config", "systemd", "user", "sdmotion.service")
+        self._install_lock = threading.Lock()
         self.motion_data_thread = None
         self.motion_data_running = False
         self.latest_motion_data = {}
@@ -25,16 +128,54 @@ class MotionServicePlugin:
         self.cues_enabled = False
         self.sensitivity_level = 2  # 1=Low, 2=Medium, 3=High
         self.cue_types = ["visual", "haptic"]  # visual, haptic, audio
-        
+
         # Motion sickness detection parameters
         self.motion_thresholds = {
             1: {"gyro": 50, "accel": 1.5, "time_window": 3},    # Low sensitivity
-            2: {"gyro": 30, "accel": 1.3, "time_window": 2},    # Medium sensitivity  
+            2: {"gyro": 30, "accel": 1.3, "time_window": 2},    # Medium sensitivity
             3: {"gyro": 20, "accel": 1.1, "time_window": 1.5}   # High sensitivity
         }
-        
-        # Create service directory
-        os.makedirs(self.service_path, exist_ok=True)
+
+    # --- running commands as the desktop user --------------------------------
+
+    def _run_as_owner(self, cmd: List[str], *, cwd=None, timeout=DEFAULT_TIMEOUT):
+        """Run a command in the desktop user's session (with its user bus)."""
+        if os.geteuid() == 0 and self._owner != "root":
+            runner = shutil.which("runuser")
+            if runner is None:
+                return 127, "", "runuser not found; cannot run as user %s" % self._owner
+            wrapped = [
+                runner, "-u", self._owner, "--", "/usr/bin/env",
+                *["%s=%s" % (k, v) for k, v in self._env.items()],
+                *cmd,
+            ]
+            return _run(wrapped, cwd=cwd, timeout=timeout)
+        return _run(cmd, cwd=cwd, env=self._env, timeout=timeout)
+
+    def _systemctl(self, *args, timeout=DEFAULT_TIMEOUT):
+        return self._run_as_owner(["systemctl", "--user", *args], timeout=timeout)
+
+    def _chown_tree(self, path: str):
+        """Hand files we created as root back to the desktop user."""
+        if os.geteuid() != 0 or self._uid == 0:
+            return
+        for root, dirs, files in os.walk(path):
+            for name in [root, *[os.path.join(root, d) for d in dirs], *[os.path.join(root, f) for f in files]]:
+                try:
+                    os.chown(name, self._uid, self._gid)
+                except OSError as e:
+                    decky.logger.warning(f"chown failed for {name}: {e}")
+
+    def _udp_port_probe(self) -> bool:
+        """Best effort: UDP has no handshake, so this only proves we could send."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(1)
+            sock.sendto(b"test", ("127.0.0.1", 27760))
+            sock.close()
+            return True
+        except OSError:
+            return False
 
     def _get_bin_dir(self) -> Path:
         """Get the bin directory path with detailed logging"""
@@ -82,252 +223,282 @@ class MotionServicePlugin:
         await self.stop_motion_service()
         decky.logger.info("Motion Service plugin unloaded")
 
-    async def install_motion_service(self) -> Dict[str, Any]:
-        """Install the motion service from downloaded binary"""
+    ZIP_NAMES = (
+        "steamdeck_motion_service.zip",
+        "SteamDeckMotionSetup.zip",
+        "steamdeck-motion-service.zip",
+    )
+
+    def _find_zip(self, bin_dir: Path) -> Optional[Path]:
+        for name in self.ZIP_NAMES:
+            candidate = bin_dir / name
+            if candidate.exists():
+                return candidate
+        if bin_dir.exists():
+            for candidate in sorted(bin_dir.glob("*.zip")):
+                return candidate
+        return None
+
+    def _download_remote_binary(self, bin_dir: Path) -> Optional[Dict[str, Any]]:
+        """Fetch the binary the plugin declares in package.json when bin/ is empty.
+
+        A zip or git install has no bin/ directory (decky only fills it in for
+        store installs), which made every manual install fail with "binary not
+        found". Returns an error result, or None when the download worked.
+        """
+        manifest = Path(decky.DECKY_PLUGIN_DIR) / "package.json"
+        if not manifest.exists():
+            return None
         try:
-            bin_dir = self._get_bin_dir()
-            decky.logger.info(f"Starting installation from bin directory: {bin_dir}")
-            
-            # Try different possible zip file names
-            possible_zip_names = [
-                "steamdeck_motion_service.zip",
-                "SteamDeckMotionSetup.zip",
-                "steamdeck-motion-service.zip"
-            ]
-            
-            zip_path = None
-            for zip_name in possible_zip_names:
-                test_path = bin_dir / zip_name
-                decky.logger.info(f"Checking for zip file: {test_path}")
-                if test_path.exists():
-                    zip_path = test_path
-                    decky.logger.info(f"Found zip file: {zip_path}")
-                    break
-            
-            # If no specific zip found, try to find any zip file in the directory
-            if not zip_path and bin_dir.exists():
-                decky.logger.info("No specific zip found, searching for any .zip files...")
-                try:
-                    zip_files = list(bin_dir.glob("*.zip"))
-                    decky.logger.info(f"Found zip files: {[str(f.name) for f in zip_files]}")
-                    if zip_files:
-                        zip_path = zip_files[0]  # Use the first zip file found
-                        decky.logger.info(f"Using first zip file: {zip_path}")
-                except Exception as e:
-                    decky.logger.error(f"Error searching for zip files: {e}")
-            
-            if not zip_path or not zip_path.exists():
-                error_msg = f"Motion service binary not found in {bin_dir}. Checked: {possible_zip_names}"
-                decky.logger.error(error_msg)
-                return {"status": "error", "message": error_msg}
-            
-            decky.logger.info(f"Installing motion service from {zip_path}")
-            decky.logger.info(f"Zip file size: {zip_path.stat().st_size} bytes")
-            
-            # Create service directory
-            decky.logger.info(f"Creating service directory: {self.service_path}")
-            os.makedirs(self.service_path, exist_ok=True)
-            
-            # Extract the zip file
-            decky.logger.info("Extracting zip file...")
-            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_ref.extractall(self.service_path)
-            
-            decky.logger.info("Zip extraction completed")
-            
-            # Find the install script
-            install_script = None
-            decky.logger.info(f"Searching for install script in {self.service_path}")
-            
-            for root, dirs, files in os.walk(self.service_path):
-                decky.logger.info(f"Checking directory: {root}, files: {files}")
-                if "install.sh" in files:
-                    install_script = os.path.join(root, "install.sh")
-                    decky.logger.info(f"Found install script: {install_script}")
-                    break
-            
-            if not install_script:
-                error_msg = f"Install script not found in extracted files. Service path: {self.service_path}"
-                decky.logger.error(error_msg)
-                # List all extracted files for debugging
-                try:
-                    all_files = []
-                    for root, dirs, files in os.walk(self.service_path):
-                        for file in files:
-                            all_files.append(os.path.join(root, file))
-                    decky.logger.info(f"All extracted files: {all_files}")
-                except Exception as e:
-                    decky.logger.error(f"Error listing extracted files: {e}")
-                return {"status": "error", "message": error_msg}
-            
-            # Make install script executable
-            decky.logger.info(f"Making install script executable: {install_script}")
-            os.chmod(install_script, 0o755)
-            
-            # Run the install script
-            decky.logger.info("Running install script...")
-            result = subprocess.run(
-                ["/bin/bash", install_script],
-                cwd=os.path.dirname(install_script),
-                capture_output=True,
-                text=True,
-                timeout=120  # Increased timeout to 2 minutes
-            )
-            
-            decky.logger.info(f"Install script exit code: {result.returncode}")
-            decky.logger.info(f"Install script stdout: {result.stdout}")
-            decky.logger.info(f"Install script stderr: {result.stderr}")
-            
-            if result.returncode == 0:
-                decky.logger.info("Motion service installed successfully")
-                return {
-                    "status": "success", 
-                    "message": "Motion service installed successfully",
-                    "output": result.stdout
-                }
-            else:
-                error_msg = f"Installation failed with exit code {result.returncode}: {result.stderr}"
-                decky.logger.error(error_msg)
-                return {
-                    "status": "error", 
-                    "message": error_msg
-                }
-                
+            entry = json.loads(manifest.read_text()).get("remote_binary") or []
+            entry = entry[0]
+            url, name, digest = entry["url"], entry["name"], entry.get("sha256hash", "")
         except Exception as e:
-            error_msg = f"Installation error: {str(e)}"
-            decky.logger.error(error_msg)
+            decky.logger.warning(f"No usable remote_binary in package.json: {e}")
+            return None
+        if not digest:
+            return {"status": "error", "message": "remote_binary in package.json has no sha256hash; refusing to download"}
+        try:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            decky.logger.info(f"Downloading {url}")
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                payload = resp.read(64 * 1024 * 1024)
+            actual = hashlib.sha256(payload).hexdigest()
+            if actual != digest.lower():
+                return {
+                    "status": "error",
+                    "message": f"Downloaded {name} failed its checksum (expected {digest}, got {actual})",
+                }
+            target = bin_dir / name
+            target.write_bytes(payload)
+            decky.logger.info(f"Downloaded {name} ({len(payload)} bytes, sha256 OK)")
+            return None
+        except Exception as e:
+            decky.logger.error(f"Downloading the motion service binary failed: {e}")
+            return {"status": "error", "message": f"Could not download the motion service binary: {e}"}
+
+    @staticmethod
+    def _find_payload(staging: Path) -> Optional[Path]:
+        for root, _dirs, files in os.walk(staging):
+            if "sdmotion" in files and "sdmotion.service" in files:
+                return Path(root)
+        return None
+
+    def _install_payload(self, payload: Path) -> Dict[str, Any]:
+        """Install the extracted payload for the desktop user."""
+        # 1. binary + helper scripts
+        os.makedirs(self.service_path, exist_ok=True)
+        shutil.copy2(payload / "sdmotion", self.binary_path)
+        os.chmod(self.binary_path, 0o755)
+        for name in ("uninstall.sh", "logcurrentrun.sh"):
+            src = payload / name
+            if src.exists():
+                dst = os.path.join(self.service_path, name)
+                shutil.copy2(src, dst)
+                os.chmod(dst, 0o755)
+
+        # 2. systemd user unit (install.sh's `systemctl --user` and `$HOME/Desktop`
+        #    steps assumed a login shell, so do it here instead)
+        os.makedirs(os.path.dirname(self.unit_path), exist_ok=True)
+        shutil.copy2(payload / "sdmotion.service", self.unit_path)
+
+        # 3. optional desktop shortcut, only when the desktop directory exists
+        shortcut = payload / "uninstall-sdmotion.desktop"
+        desktop = Path(self._home) / "Desktop"
+        if shortcut.exists() and desktop.is_dir():
+            dst = desktop / shortcut.name
+            shutil.copy2(shortcut, dst)
+            os.chmod(dst, 0o755)
+
+        self._chown_tree(self.service_path)
+        self._chown_tree(os.path.dirname(self.unit_path))
+
+        # 4. register and start the user service
+        steps = []
+        rc, out, err = self._systemctl("daemon-reload", timeout=30)
+        if rc != 0:
+            return self._failed("systemctl --user daemon-reload", rc, out, err)
+        steps.append("daemon-reload")
+
+        rc, out, err = self._systemctl("enable", "--now", "sdmotion.service", timeout=60)
+        if rc != 0:
+            return self._failed("systemctl --user enable --now sdmotion.service", rc, out, err)
+        steps.append("enable --now")
+
+        enabled_rc, enabled_out, _ = self._systemctl("is-enabled", "sdmotion.service", timeout=10)
+        active_rc, active_out, _ = self._systemctl("is-active", "sdmotion.service", timeout=10)
+        active = active_out.strip() == "active" and active_rc == 0
+        enabled = enabled_out.strip() in ("enabled", "enabled-runtime", "static", "indirect") or enabled_rc == 0
+
+        message = "Motion service installed for %s" % self._owner
+        if not active:
+            message += " (installed, but the service is not running yet: %s)" % (active_out.strip() or "unknown")
+        elif not enabled:
+            message += " (running, but not enabled at boot)"
+        decky.logger.info(message)
+        return {
+            "status": "success",
+            "message": message,
+            "output": "\n".join(steps),
+            "installed": True,
+            "running": active,
+            "enabled": enabled,
+        }
+
+    def _failed(self, what: str, rc: int, out: str, err: str) -> Dict[str, Any]:
+        detail = (err or out).strip()
+        message = f"{what} failed (exit {rc})" + (f": {detail}" if detail else "")
+        decky.logger.error(message)
+        return {"status": "error", "message": message, "output": detail}
+
+    def _install_sync(self) -> Dict[str, Any]:
+        decky.logger.info(
+            f"Installing motion service for {self._owner} (uid {self._uid}, home {self._home})"
+        )
+        bin_dir = self._get_bin_dir()
+        zip_path = self._find_zip(bin_dir)
+        if zip_path is None:
+            decky.logger.info(f"No zip bundled in {bin_dir}; trying the declared remote binary")
+            failure = self._download_remote_binary(bin_dir)
+            if failure is not None:
+                return failure
+            zip_path = self._find_zip(bin_dir)
+        if zip_path is None:
+            checked = ", ".join(self.ZIP_NAMES)
+            message = (
+                f"Motion service binary not found in {bin_dir} "
+                f"(looked for {checked} and any *.zip). Install the plugin from the Decky "
+                "store, or drop SteamDeckMotionSetup.zip into that directory and retry."
+            )
+            decky.logger.error(message)
+            return {"status": "error", "message": message}
+
+        decky.logger.info(f"Installing from {zip_path} ({zip_path.stat().st_size} bytes)")
+        # Stage the archive elsewhere: a bad zip must not leave a half-extracted
+        # tree where the binary is expected.
+        with tempfile.TemporaryDirectory(prefix="sdmotion-install-") as staging:
+            with zipfile.ZipFile(zip_path) as archive:
+                archive.extractall(staging)
+            payload = self._find_payload(Path(staging))
+            if payload is None:
+                listing = sorted(
+                    str(p.relative_to(staging)) for p in Path(staging).rglob("*") if p.is_file()
+                )
+                message = (
+                    "Extracted archive does not contain sdmotion and sdmotion.service. "
+                    f"Files: {listing[:20]}"
+                )
+                decky.logger.error(message)
+                return {"status": "error", "message": message}
+            decky.logger.info(f"Payload directory: {payload}")
+            return self._install_payload(payload)
+
+    async def install_motion_service(self) -> Dict[str, Any]:
+        """Install the motion service without blocking the plugin's event loop.
+
+        Decky runs every plugin on one asyncio loop. The old code ran the install
+        (up to a 120 s `subprocess.run`) inline, which froze the whole panel:
+        the button stayed on "Installing Dependencies..." and the status poll
+        never answered again.
+        """
+        if not self._install_lock.acquire(blocking=False):
+            return {"status": "error", "message": "Installation already in progress"}
+        try:
+            return await asyncio.to_thread(self._install_sync)
+        except Exception as e:
             import traceback
+
+            decky.logger.error(f"Installation error: {e}")
             decky.logger.error(f"Full traceback: {traceback.format_exc()}")
-            return {"status": "error", "message": error_msg}
+            return {"status": "error", "message": f"Installation error: {e}"}
+        finally:
+            self._install_lock.release()
+
+    def _status_sync(self) -> Dict[str, Any]:
+        if not os.path.exists(self.binary_path):
+            return {
+                "status": "not_installed",
+                "installed": False,
+                "running": False,
+                "message": "Motion service not installed",
+            }
+        rc, out, err = self._systemctl("is-active", "sdmotion.service", timeout=10)
+        state = out.strip() or err.strip() or "unknown"
+        running = rc == 0 and out.strip() == "active"
+        return {
+            "status": "success",
+            "installed": True,
+            "running": running,
+            "state": state,
+            "udp_available": self._udp_port_probe(),
+            "message": "Service running" if running else f"Service {state}",
+        }
 
     async def check_service_status(self) -> Dict[str, Any]:
         """Check if the motion service is installed and running"""
         try:
-            # Check if binary exists
-            if not os.path.exists(self.binary_path):
-                return {
-                    "status": "not_installed",
-                    "installed": False,
-                    "running": False,
-                    "message": "Motion service not installed"
-                }
-            
-            # Check if service is running via systemd
-            try:
-                result = subprocess.run(
-                    ["systemctl", "--user", "is-active", "sdmotion"],
-                    capture_output=True,
-                    text=True
-                )
-                
-                is_running = result.returncode == 0 and result.stdout.strip() == "active"
-                
-                # Check if UDP port is open
-                udp_open = False
-                try:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    sock.settimeout(1)
-                    sock.sendto(b"test", ("127.0.0.1", 27760))
-                    sock.close()
-                    udp_open = True
-                except:
-                    pass
-                
-                return {
-                    "status": "success",
-                    "installed": True,
-                    "running": is_running,
-                    "udp_available": udp_open,
-                    "message": "Service running" if is_running else "Service stopped"
-                }
-                
-            except Exception as e:
-                return {
-                    "status": "success",
-                    "installed": True,
-                    "running": False,
-                    "message": f"Cannot check service status: {str(e)}"
-                }
-                
+            return await asyncio.to_thread(self._status_sync)
         except Exception as e:
             decky.logger.error(f"Status check error: {str(e)}")
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "installed": False, "running": False, "message": str(e)}
+
+    def _start_sync(self) -> Dict[str, Any]:
+        if not os.path.exists(self.binary_path):
+            return {"status": "error", "message": "Motion service not installed"}
+        rc, out, err = self._systemctl("start", "sdmotion.service", timeout=30)
+        if rc != 0:
+            return self._failed("systemctl --user start sdmotion.service", rc, out, err)
+        time.sleep(1)
+        rc, out, _ = self._systemctl("is-active", "sdmotion.service", timeout=10)
+        if rc != 0 or out.strip() != "active":
+            return {"status": "error", "message": f"Service did not stay up: {out.strip() or 'unknown'}"}
+        decky.logger.info("Motion service started")
+        return {"status": "success", "message": "Motion service started"}
 
     async def start_motion_service(self) -> Dict[str, Any]:
         """Start the motion service"""
         try:
-            if not os.path.exists(self.binary_path):
-                return {"status": "error", "message": "Motion service not installed"}
-            
-            # Start via systemd
-            result = subprocess.run(
-                ["systemctl", "--user", "start", "sdmotion"],
-                capture_output=True,
-                text=True
-            )
-            
-            if result.returncode == 0:
-                # Wait a moment for service to fully start
-                time.sleep(2)
-                decky.logger.info("Motion service started")
-                return {"status": "success", "message": "Motion service started"}
-            else:
-                decky.logger.error(f"Failed to start service: {result.stderr}")
-                return {"status": "error", "message": f"Failed to start: {result.stderr}"}
-                
+            return await asyncio.to_thread(self._start_sync)
         except Exception as e:
             decky.logger.error(f"Start service error: {str(e)}")
             return {"status": "error", "message": str(e)}
 
+    def _stop_sync(self) -> Dict[str, Any]:
+        self.motion_data_running = False
+        if self.motion_data_thread and self.motion_data_thread.is_alive():
+            self.motion_data_thread.join(timeout=2)
+        rc, out, err = self._systemctl("stop", "sdmotion.service", timeout=30)
+        if rc != 0:
+            return self._failed("systemctl --user stop sdmotion.service", rc, out, err)
+        decky.logger.info("Motion service stopped")
+        return {"status": "success", "message": "Motion service stopped"}
+
     async def stop_motion_service(self) -> Dict[str, Any]:
         """Stop the motion service"""
         try:
-            # Stop motion data monitoring
-            self.motion_data_running = False
-            if self.motion_data_thread and self.motion_data_thread.is_alive():
-                self.motion_data_thread.join(timeout=2)
-            
-            # Stop via systemd
-            result = subprocess.run(
-                ["systemctl", "--user", "stop", "sdmotion"],
-                capture_output=True,
-                text=True
-            )
-            
-            decky.logger.info("Motion service stopped")
-            return {"status": "success", "message": "Motion service stopped"}
-                
+            return await asyncio.to_thread(self._stop_sync)
         except Exception as e:
             decky.logger.error(f"Stop service error: {str(e)}")
             return {"status": "error", "message": str(e)}
 
+    def _uninstall_sync(self) -> Dict[str, Any]:
+        self._stop_sync()
+        self._systemctl("disable", "sdmotion.service", timeout=30)
+        if os.path.exists(self.service_path):
+            shutil.rmtree(self.service_path, ignore_errors=True)
+        if os.path.exists(self.unit_path):
+            try:
+                os.remove(self.unit_path)
+            except OSError as e:
+                decky.logger.warning(f"Could not remove {self.unit_path}: {e}")
+        self._systemctl("daemon-reload", timeout=30)
+        decky.logger.info("Motion service uninstalled")
+        return {"status": "success", "message": "Motion service uninstalled"}
+
     async def uninstall_motion_service(self) -> Dict[str, Any]:
         """Uninstall the motion service"""
         try:
-            # Stop the service first
-            await self.stop_motion_service()
-            
-            # Remove systemd service
-            try:
-                subprocess.run(
-                    ["systemctl", "--user", "disable", "sdmotion"],
-                    capture_output=True
-                )
-            except:
-                pass
-            
-            # Remove service files
-            if os.path.exists(self.service_path):
-                shutil.rmtree(self.service_path)
-            
-            # Remove systemd service file
-            service_file = os.path.expanduser("~/.config/systemd/user/sdmotion.service")
-            if os.path.exists(service_file):
-                os.remove(service_file)
-            
-            decky.logger.info("Motion service uninstalled")
-            return {"status": "success", "message": "Motion service uninstalled"}
-            
+            return await asyncio.to_thread(self._uninstall_sync)
         except Exception as e:
             decky.logger.error(f"Uninstall error: {str(e)}")
             return {"status": "error", "message": str(e)}
@@ -631,4 +802,4 @@ class MotionServicePlugin:
         decky.logger.error(f"FRONTEND: {error}")
 
 # Plugin instance
-Plugin = MotionServicePlugin()
+Plugin = MotionServicePlugin
