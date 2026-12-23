@@ -653,20 +653,24 @@ class MotionServicePlugin:
             thread = self.motion_data_thread
             if stop is not None:
                 stop.set()
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=timeout)
-                if thread.is_alive():
-                    decky.logger.warning("Motion monitor thread did not stop in time")
+        # Wait outside the lock: the monitor can sit in recvfrom for its full
+        # socket timeout, and start/stop must not block on that while holding
+        # the lock.
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                decky.logger.warning("Motion monitor thread did not stop in time")
+        with self._monitor_lock:
             # clear the state only if it still belongs to this monitor
             if self.motion_data_thread is thread and self.motion_data_stop is stop:
                 self.motion_data_thread = None
                 self.motion_data_stop = None
                 self.motion_data_running = False
 
-    def _stop_sync(self) -> Dict[str, Any]:
+    def _stop_sync(self, allow_missing: bool = False) -> Dict[str, Any]:
         self._stop_monitor()
         rc, out, err = self._systemctl("stop", "sdmotion.service", timeout=30)
-        if rc != 0:
+        if rc != 0 and not (allow_missing and (rc == 5 or "not loaded" in err.lower())):
             return self._failed("systemctl --user stop sdmotion.service", rc, out, err)
         decky.logger.info("Motion service stopped")
         return {"status": "success", "message": "Motion service stopped"}
@@ -681,7 +685,7 @@ class MotionServicePlugin:
 
     def _uninstall_sync(self) -> Dict[str, Any]:
         problems: List[str] = []
-        stop_result = self._stop_sync()
+        stop_result = self._stop_sync(allow_missing=True)
         if stop_result.get("status") != "success":
             problems.append(stop_result.get("message", "stopping the service failed"))
 
